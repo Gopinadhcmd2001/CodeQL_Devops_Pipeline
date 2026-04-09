@@ -1,41 +1,47 @@
 #!/usr/bin/env python3
-
 """
 CodeQL Scan Database Update Script
 
 This script fetches open CodeQL alerts from GitHub repositories and updates the MongoDB database
-with current scan data. It's designed to be called from Jenkins pipelines to maintain up-to-date
-CodeQL scan information in the DTN database.
+with current scan data. It's designed to be called from CI/CD pipelines to maintain up-to-date
+CodeQL scan information without running a full scan.
 
 Usage:
-    python update_codeQL_scan_DB.py -w <workspace> -t <token> -bn <branch> -r <repo> -sm <module> -sc <category> -incpth <paths>
+    python update_codeQL_scan_DB.py -w <workspace> -t <token> -bn <branch> -r <repo> -sm <module> -sc <category> -incpth <paths> -db <host> -m <dbname>
 
-Required Arguments:
-    -w, --workspace      : Workspace directory path
-    -t, --token         : GitHub API token for authentication
-    -bn, --branch_name  : Branch name to scan
-    -r, --repo          : Repository name (owner/repo format)
-    -sm, --module_name  : Module/scan name identifier
-    -sc, --category     : Scan category identifier
-    -incpth, --include_path : Paths to include in the scan
+Example:
+    python update_codeQL_scan_DB.py -w /workspace -t $GITHUB_TOKEN -bn main -r myorg/myrepo -sm MyProject -sc default -incpth "src/**" -db mongodb.example.com -m codeql_metrics
 """
 
 import sys
 import argparse
+import subprocess
+import urllib.parse
+from datetime import datetime
 from socket import gethostbyname
 
-import requests
-from datetime import datetime
-import urllib.parse
+# Optional imports - install if not available
+try:
+    import requests
+    REQUESTS_AVAILABLE = True
+except ImportError:
+    print("requests not found - attempting to install automatically...")
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "requests"])
+        print("Successfully installed requests")
+        import requests
+        REQUESTS_AVAILABLE = True
+    except Exception as e:
+        REQUESTS_AVAILABLE = False
+        print(f"Warning: Failed to install requests. Error: {e}")
+        sys.exit(1)
 
-# Optional MongoDB import - auto-install if not available
 try:
     from pymongo import MongoClient
     MONGODB_AVAILABLE = True
 except ImportError:
     print("pymongo not found - attempting to install automatically...")
     try:
-        import subprocess
         subprocess.check_call([sys.executable, "-m", "pip", "install", "pymongo"])
         print("Successfully installed pymongo")
         from pymongo import MongoClient
@@ -58,6 +64,10 @@ def fetch_open_codeql_alerts(repo_full_name, token, branch_name=None, include_pa
     Returns:
         list: List of open alerts with relevant information
     """
+    if not REQUESTS_AVAILABLE:
+        print("Error: requests module not available")
+        return []
+    
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json"
@@ -68,11 +78,6 @@ def fetch_open_codeql_alerts(repo_full_name, token, branch_name=None, include_pa
     alerts = []
     
     base_url = f"https://api.github.com/repos/{repo_full_name}/code-scanning/alerts"
-    params_common = f"state=open&tool_name=CodeQL&per_page={per_page}"
-    
-    # Add branch filter if specified
-    if branch_name:
-        params_common += f"&ref={branch_name}"
     
     # Parse comma-separated include paths
     include_paths = []
@@ -82,11 +87,21 @@ def fetch_open_codeql_alerts(repo_full_name, token, branch_name=None, include_pa
     total_alerts_fetched = 0
     
     while True:
-        url = f"{base_url}?{params_common}&page={page}"
+        params = {
+            'state': 'open',
+            'tool_name': 'CodeQL',
+            'per_page': per_page,
+            'page': page
+        }
+        
+        # Add branch filter if specified
+        if branch_name:
+            params['ref'] = branch_name
+        
         try:
-            resp = requests.get(url, headers=headers, timeout=30)
+            resp = requests.get(base_url, headers=headers, params=params, timeout=30)
             if resp.status_code != 200:
-                print(f"GitHub API error fetching alerts (status {resp.status_code}): {resp.text[:300]}")
+                print(f"GitHub API error (status {resp.status_code}): {resp.text[:300]}")
                 break
                 
             page_alerts = resp.json()
@@ -128,7 +143,7 @@ def fetch_open_codeql_alerts(repo_full_name, token, branch_name=None, include_pa
                     if include_paths:
                         file_path = alert_data['file_path']
                         # File must match at least one of the include paths
-                        path_match = any(file_path.startswith(path) for path in include_paths)
+                        path_match = any(file_path.startswith(path.rstrip('*').rstrip('/')) for path in include_paths)
                     
                     if path_match:
                         alerts.append(alert_data)
@@ -143,10 +158,11 @@ def fetch_open_codeql_alerts(repo_full_name, token, branch_name=None, include_pa
                 break
                 
         except Exception as e:
-            print(f"Error fetching alerts from GitHub API for {repo_full_name} (page {page}): {e}")
+            print(f"Error fetching alerts from GitHub API (page {page}): {e}")
             break
     
-
+    print(f"Total alerts fetched from API: {total_alerts_fetched}")
+    print(f"Alerts after path filtering: {len(alerts)}")
     return alerts
 
 
@@ -183,19 +199,30 @@ def save_alerts_to_mongodb(alerts, module_name, category, scan_link, db_host, mo
         scan_link (str): GitHub security scanning link
         db_host (str): Database host
         mongodb (str): Database name
+    
+    Returns:
+        bool: True if successful, False otherwise
     """
     if not MONGODB_AVAILABLE:
         print("MongoDB functionality not available - skipping database storage")
         return False
+    
+    if not db_host:
+        print("MongoDB host not configured - skipping database storage")
+        return False
         
     try:
-        # Connect to Jenkins DB
-        hostip = gethostbyname(db_host)
-        client = MongoClient(host=hostip, port=27017)
+        # Resolve hostname to IP
+        try:
+            hostip = gethostbyname(db_host)
+        except Exception:
+            hostip = db_host  # Use as-is if resolution fails
+        
+        # Connect to MongoDB
+        client = MongoClient(host=hostip, port=27017, serverSelectionTimeoutMS=10000)
         db = client[mongodb]
         collection = db['CODE_QL_SCAN_DATA']
 
-        
         # Prepare document
         current_date = datetime.now()
         
@@ -205,7 +232,7 @@ def save_alerts_to_mongodb(alerts, module_name, category, scan_link, db_host, mo
         # Create summary document
         doc = {
             'Module_Name': module_name,
-            'Category': module_name + '_' + category,
+            'Category': f"{module_name}_{category}",
             'open_issues': open_issues,
             'Date': current_date,
             'Scan_Link': scan_link
@@ -213,7 +240,11 @@ def save_alerts_to_mongodb(alerts, module_name, category, scan_link, db_host, mo
         
         # Insert document into MongoDB
         result = collection.insert_one(doc)
-        print(f"Open issues found: {open_issues}")
+        print(f"Successfully stored record to MongoDB")
+        print(f"  Module: {module_name}")
+        print(f"  Category: {module_name}_{category}")
+        print(f"  Open Issues: {open_issues}")
+        print(f"  Document ID: {result.inserted_id}")
         
         # Close connection
         client.close()
@@ -225,7 +256,14 @@ def save_alerts_to_mongodb(alerts, module_name, category, scan_link, db_host, mo
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Update CodeQL scan data in MongoDB database')
+    parser = argparse.ArgumentParser(
+        description='Update CodeQL scan data in MongoDB database',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+    python update_codeQL_scan_DB.py -w /workspace -t $GITHUB_TOKEN -bn main -r myorg/myrepo -sm MyProject -sc default -incpth "src/**" -db mongodb.example.com -m codeql_metrics
+        """
+    )
     
     # Required arguments
     parser.add_argument('-w', '--workspace', required=True, help='Workspace directory path')
@@ -248,11 +286,17 @@ def main():
     print(f"Module: {args.module_name}")
     print(f"Category: {args.category}")
     print(f"Include Path: {args.include_path}")
+    print(f"Database Host: {args.db_host}")
+    print(f"Database Name: {args.mongodb}")
     print("-" * 80)
     
     # Generate scan link
     scan_link = generate_codeql_scan_link(args.repo, args.branch_name, args.include_path)
+    print(f"Scan Link: {scan_link}")
+    print("-" * 80)
+    
     # Fetch open alerts from GitHub
+    print("Fetching open CodeQL alerts from GitHub...")
     alerts = fetch_open_codeql_alerts(
         repo_full_name=args.repo,
         token=args.token,
@@ -264,10 +308,22 @@ def main():
         print("No open CodeQL alerts found matching the specified criteria")
         # Still save to database with zero count
         alerts = []
+    else:
+        print(f"Found {len(alerts)} open alerts")
         
     # Save to database
-    success = save_alerts_to_mongodb(alerts, args.module_name, args.category, scan_link, args.db_host, args.mongodb)
+    print("-" * 80)
+    print("Saving to MongoDB...")
+    success = save_alerts_to_mongodb(
+        alerts, 
+        args.module_name, 
+        args.category, 
+        scan_link, 
+        args.db_host, 
+        args.mongodb
+    )
     
+    print("-" * 80)
     if success:
         print("CodeQL scan data update completed successfully")
         sys.exit(0)
@@ -277,6 +333,4 @@ def main():
 
 
 if __name__ == "__main__":
-    
-
     main()
